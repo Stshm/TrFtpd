@@ -8,6 +8,7 @@ var querystring = require('querystring')
 
 var acl = require('./acl.js');
 var conf = require('./conf.js');
+var safePath = require('./lib/safe-path.js');
 
 var config = conf.readConfig(path.join('etc','trftpd.conf'));
 
@@ -28,8 +29,9 @@ var tlsCert      = path.join(process.cwd(), 'etc/tls-cert.pem');
 
 /* program path */
 var pathProg = process.cwd();
+dirPathHtml = path.join(pathProg, dirPathHtml);
 /* control port */
-listenPort 	 = config['WebAdminPort'];
+listenPort 	 = Number(config['WebAdminPort']);
 /* passwd file for this service */
 if(config['PathPasswd'].match(/^\//))
 	acl.pathPasswd = config['PathPasswd'];
@@ -54,14 +56,14 @@ acl.hashAlgo = config['HashAlgo']
 
 /* tls key file */
 if(config['WebAdminFileTlsKey'].match(/^\//))
-	tlsKey = config['FileTlsKey'];
+	tlsKey = config['WebAdminFileTlsKey'];
 else
-	tlsKey = path.join(pathProg, config['FileTlsKey']);
+	tlsKey = path.join(pathProg, config['WebAdminFileTlsKey']);
 /* tls cert file */
 if(config['WebAdminFileTlsCert'].match(/^\//))
-	tlsCert = config['FileTlsCert'];
+	tlsCert = config['WebAdminFileTlsCert'];
 else
-	tlsCert = path.join(pathProg, config['FileTlsCert']);
+	tlsCert = path.join(pathProg, config['WebAdminFileTlsCert']);
 
 if(config['Debug'] === 'true'){
 	debug = true;
@@ -103,8 +105,19 @@ var server = https.createServer(opts, function(req, res) {
 	/* user authorization [Basic] */
 	if(req.headers['authorization']){
 		var msgAuth = req.headers['authorization'].split(' ');
-		var auth = new Buffer(msgAuth[1],'base64').toString().split(':');
-		acl.checkPasswdUser(auth[0], auth[1],function(userInf) {
+		if (msgAuth.length !== 2 || msgAuth[0].toLowerCase() !== 'basic') {
+			unauthorized();
+			return;
+		}
+		var decodedAuth = Buffer.from(msgAuth[1],'base64').toString();
+		var authSeparator = decodedAuth.indexOf(':');
+		if (authSeparator < 0) {
+			unauthorized();
+			return;
+		}
+		var authUser = decodedAuth.slice(0, authSeparator);
+		var authPassword = decodedAuth.slice(authSeparator + 1);
+		acl.checkPasswdUser(authUser, authPassword,function(userInf) {
 			if(userInf && userInf['gid'] == 0) {
 				authorized();
 			}else{
@@ -127,11 +140,17 @@ var server = https.createServer(opts, function(req, res) {
 			/* control page */
 			if (url_obj.pathname === '/'){
 				res.writeHead(200, { "Content-Type": "text/html" });
-				fs.createReadStream('html/index.html').pipe(res);
+				fs.createReadStream(path.join(dirPathHtml, 'index.html')).pipe(res);
 
 			}else if (url_obj.pathname.match(/\/icons\/.+/)){
-				res.writeHead(200, { "Content-Type": "image/png" });
-				fs.createReadStream('html' + url_obj.pathname).pipe(res);
+				try {
+					var iconPath = resolveHtmlPath(url_obj.pathname);
+					res.writeHead(200, { "Content-Type": "image/png" });
+					fs.createReadStream(iconPath).pipe(res);
+				} catch (e) {
+					res.writeHead(403, { "Content-Type": "text/html" });
+					fs.createReadStream('errdocs/403.html').pipe(res);
+				}
 
 			}else if (url_obj.pathname === '/users'){
 
@@ -154,7 +173,14 @@ var server = https.createServer(opts, function(req, res) {
 				});
 			}else{
 						
-				var reader = fs.createReadStream('html' + url_obj.pathname);
+				var reader;
+				try {
+					reader = fs.createReadStream(resolveHtmlPath(url_obj.pathname));
+				} catch (e) {
+					res.writeHead(403, { "Content-Type": "text/html" });
+					fs.createReadStream('errdocs/403.html').pipe(res);
+					return;
+				}
 				reader.on('error', function(e){
 					res.writeHead(403, { "Content-Type": "text/html" });
 					fs.createReadStream('errdocs/403.html').pipe(res);
@@ -167,18 +193,27 @@ var server = https.createServer(opts, function(req, res) {
 			}
 		}else if(req.method === 'POST'){
 		   var data = '';
-		    
-		    req.on('readable', function(chunk) {
-		        data += req.read();
+		   var bodyTooLarge = false;
+
+		    req.on('data', function(chunk) {
+				if (bodyTooLarge) return;
+		        data += chunk;
+				if (Buffer.byteLength(data) > 1024 * 1024) {
+					bodyTooLarge = true;
+					res.writeHead(413, {'Content-Type': 'text/plain'});
+					res.end('Request body too large');
+				}
 		    });
 
 		    req.on('end', function() {
+				if (bodyTooLarge) return;
 		        var q = querystring.parse(data);
-			
+
+				try {
 				if(q['method'] === 'readAcl'){
 					res.writeHead(200, {'Content-Type': 'text/plain' });
 					debugLog( q['directory']);
-					acl.readAcl(path.join(dirPathFiles, q['directory']),
+					acl.readAcl(resolveFtpPath(q['directory']),
 														function(directory,acl){
 						debugLog(acl);
 						res.write(JSON.stringify(acl)); 
@@ -186,8 +221,7 @@ var server = https.createServer(opts, function(req, res) {
 					});
 				}else if(q['method'] === 'getSubDirectories'){
 					res.writeHead(200, {'Content-Type': 'text/plain' });
-					acl.getSubDirectories(path.join(dirPathFiles, 
-														q['directory']),
+					acl.getSubDirectories(resolveFtpPath(q['directory']),
 															function(dirs){
 						res.write(JSON.stringify(dirs)); 
 						res.end();
@@ -250,7 +284,7 @@ var server = https.createServer(opts, function(req, res) {
 					});
 				}else if(q['method'] === 'getAclOwners'){
 					res.writeHead(200, {'Content-Type': 'text/plain' });
-					var ret = acl.getAclOwners(path.join(dirPathFiles, q['directory']),
+					var ret = acl.getAclOwners(resolveFtpPath(q['directory']),
 					function(ret){
 						debugLog('getAclOwners: ' + ret );
 						res.write(JSON.stringify(ret));
@@ -258,7 +292,7 @@ var server = https.createServer(opts, function(req, res) {
 					});
 				}else if(q['method'] === 'updateAcl'){
 					res.writeHead(200, {'Content-Type': 'text/plain' });
-					var ret = acl.updateAcl(path.join(dirPathFiles, q['directory']),
+					var ret = acl.updateAcl(resolveFtpPath(q['directory']),
 												q['type'], q['target'],
 												q['fp'],
 					function(ret){
@@ -266,7 +300,18 @@ var server = https.createServer(opts, function(req, res) {
 						res.write(JSON.stringify(ret));
 						res.end();
 					});
-				}			
+				}else{
+					res.writeHead(400, {'Content-Type': 'text/plain'});
+					res.end('Unknown method');
+				}
+				} catch (e) {
+					if (e && e.code === 'ERR_PATH_OUTSIDE_ROOT') {
+						res.writeHead(400, {'Content-Type': 'text/plain'});
+						res.end('Invalid path');
+						return;
+					}
+					throw e;
+				}
 		    });
 
 		}else{
@@ -275,15 +320,33 @@ var server = https.createServer(opts, function(req, res) {
 			fs.createReadStream('errdocs/403.html').pipe(res);
 		}
 	}
+
+	function resolveHtmlPath(requestPath) {
+		return safePath.resolveWithinRoot(
+			dirPathHtml,
+			dirPathHtml,
+			decodeURIComponent(requestPath)
+		);
+	}
+
+	function resolveFtpPath(requestPath) {
+		return safePath.resolveWithinRoot(dirPathFiles, dirPathFiles, requestPath);
+	}
 });
 
 
 server.listen(listenPort);
-console.log("server listening on port %d", listenPort);
+server.on('listening', function() {
+	console.log("server listening on port %d", listenPort);
+});
+
+server.on('error', function(e) {
+	console.error('Error: Cannot listen on port ' + listenPort + ': ' + e.message);
+	process.exitCode = 1;
+});
 
 server.on('clientError', function(e, socket) {
     debugLog("Got clent error: " + e.message);
 	socket.end();
 	socket.destroy();	
 });
-

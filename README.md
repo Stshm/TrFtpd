@@ -1,29 +1,123 @@
 # TrFtpd
-Ftp server application on NODE.JS
 
-### Install  
-Decompress archive , keeping directory strucuture, and move the program directory.
+TrFtpd is a small FTP/FTPS server and web administration interface written in
+Node.js. It began as a learning project and is currently being modernized.
 
-First, create public/private key, using OpenSSL command-line. On easy way, type below.
+> **Security warning:** this repository contains the historical `admin/admin`
+> development credential. Run the admin setup command before exposing either
+> service to another machine.
 
-$sh ./mktlskey.sh
+## Requirements
 
-Default key files placement is [TrFtpRoot]/etc/
+- Node.js 20 or newer
+- OpenSSL (only for generating a local development certificate)
 
-To run ftp server(default contorol port is 8021)
+The project currently has no third-party runtime dependencies.
 
-$node trftpd.js
+## Development checks
 
-To run Web admin interface
+```sh
+npm test
+npm run check
+npm run test:integration
+```
 
-$node ftpwebadm.js
+The integration suite starts a temporary local FTP server and requires permission
+to open loopback sockets. It covers pipelined commands, active and passive data
+connections, explicit FTPS, successful and interrupted uploads, and shutdown.
 
-Run web browser, and access to https://localhost:9433
+## Local setup
 
-Built in admin user/password is [admin/admin] Built in guest user/password is [guest/guest]
+Generate a self-signed certificate for development:
 
-Note:
-In default configuration, path is specified relatively.
+```sh
+./mktlskey.sh
+```
 
+The generated private key and certificate are written below `etc/` and are
+ignored by Git. The certificate is intended for local development only.
 
+Start the FTP server (the default control port is `8021`):
 
+```sh
+node trftpd.js
+```
+
+Start the web administration interface:
+
+```sh
+node ftpwebadm.js
+```
+
+Then open `https://localhost:9443`.
+
+Configuration is read from `etc/trftpd.conf`. Relative paths in that file are
+resolved from the directory in which the process is started.
+
+Passive data connections use `PassivePortMin` through `PassivePortMax`.
+`DataConnectionTimeoutMs` limits passive accept waits, active connection waits,
+idle data sockets, and TLS data handshakes. Occupied passive ports are retried
+up to ten times within the configured range.
+
+## Administrator setup
+
+The administrator login name is fixed as `admin`. Set its deployment password
+interactively before starting the service:
+
+```sh
+npm run setup-admin
+```
+
+The prompt does not echo the password. New passwords must contain at least 12
+characters and are stored using scrypt. Existing historical SHA-256 records can
+still be verified during migration.
+
+For non-interactive provisioning, pass the password over standard input rather
+than placing it in command-line arguments:
+
+```sh
+printf '%s\n' "$TRFTPD_NEW_PASSWORD" | npm run setup-admin -- --password-stdin
+```
+
+## Anonymous FTP
+
+Anonymous access is disabled by default. To enable it, change the following
+setting in `etc/trftpd.conf`:
+
+```ini
+AllowAnonymous = true
+```
+
+Both `USER anonymous` and `USER guest` map to the locked `guest` account and
+therefore share its home directory, group, and ACL permissions. The supplied
+`PASS` value is not authenticated, but it must have an email-address shape such
+as `ftp-user@example.com`. The guest password field remains locked and cannot be
+used for ordinary password authentication.
+
+## Upload handlers
+
+TrFtpd emits an upload event after the destination file has been fully flushed.
+To run trusted application code for each completed upload, set a CommonJS module
+in `etc/trftpd.conf`:
+
+```ini
+UploadHandler = 'examples/on-upload.js'
+```
+
+The module must export an asynchronous or synchronous function:
+
+```js
+module.exports = async function onUpload(event) {
+	// event: type, user, path, relativePath, bytes, uploadedAt
+};
+```
+
+See `examples/on-upload.js` for a content-aware JSON example. Handler failures
+are logged and do not change the FTP upload result. Handler modules execute with
+the same operating-system permissions as the server, so configure only trusted
+code.
+
+Uploads are written to a sibling temporary file and atomically moved into place
+only after the data stream flushes successfully. Transfer errors, timeouts,
+client resets, and server shutdown remove the temporary file without replacing
+an existing destination. Upload events are published only after the move.

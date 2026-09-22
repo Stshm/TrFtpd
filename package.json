@@ -1,0 +1,17 @@
+{
+  "name": "trftpd",
+  "version": "0.9.0",
+  "private": true,
+  "description": "A small FTP/FTPS server implemented with Node.js",
+  "type": "commonjs",
+  "scripts": {
+    "check": "node --check trftpd.js && node --check ftpwebadm.js && node --check acl.js && node --check conf.js && node --check lib/safe-path.js && node --check lib/network-policy.js && node --check lib/upload-events.js && node --check lib/passwords.js && node --check lib/anonymous-login.js && node --check lib/account-store.js && node --check lib/ftp-control.js && node --check lib/upload-target.js && node --check tools/setup-admin.js && node --check integration/ftp-check.js",
+    "setup-admin": "node tools/setup-admin.js",
+    "test": "node --test",
+    "test:integration": "node --test integration/ftp-check.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

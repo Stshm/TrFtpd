@@ -13,9 +13,15 @@ var util = require('util');
 var path = require('path');
 var os   = require('os');
 var emitter = require('events').EventEmitter;
+var pipeline = require('stream').pipeline;
 
 var acl = require('./acl.js');
 var conf = require('./conf.js');
+var safePath = require('./lib/safe-path.js');
+var networkPolicy = require('./lib/network-policy.js');
+var uploadEvents = require('./lib/upload-events.js');
+var ftpControl = require('./lib/ftp-control.js');
+var UploadTarget = require('./lib/upload-target.js').UploadTarget;
 
 /* set up global variable */
 var pathConf 	 = undefined;
@@ -36,15 +42,20 @@ var tlsKey       = undefined;
 var tlsCert		 = undefined;
 /* reply for SYST */
 var sysType      = os.type();
-/* internal system parameters */
-var emitDelayTime = 100;
-
 var config = conf.readConfig(pathConf);
+var allowAnonymous = config['AllowAnonymous'] === 'true';
+var dataConnectionTimeoutMs = Number(config['DataConnectionTimeoutMs']) || 30000;
+var passivePortMin = Number(config['PassivePortMin']) || 30001;
+var passivePortMax = Number(config['PassivePortMax']) || 39999;
+if(dataConnectionTimeoutMs < 1000 || dataConnectionTimeoutMs > 3600000)
+	throw new Error('DataConnectionTimeoutMs must be between 1000 and 3600000');
+if(passivePortMin < 1 || passivePortMax > 65535 || passivePortMin > passivePortMax)
+	throw new Error('Invalid passive port range');
 
 /* program path */
 var pathProg = process.cwd();
 /* control port */
-ctrlPort 	 = config['CtrlPort'];
+ctrlPort 	 = Number(config['CtrlPort']);
 /* passwd file for this service */
 if(config['PathPasswd'].match(/^\//))
 	acl.pathPasswd = config['PathPasswd'];
@@ -63,6 +74,16 @@ else
 
 /* stored hashed password algol */
 acl.hashAlgo = config['HashAlgo']
+var uploadEventBus = new uploadEvents.UploadEventBus(acl.dirPathFiles);
+uploadEventBus.on('error', function(e) {
+	console.error('Upload handler failed: ' + e.stack);
+});
+if(config['UploadHandler']) {
+	var configuredUploadHandler = uploadEvents.loadUploadHandler(
+		config['UploadHandler'], pathProg
+	);
+	uploadEventBus.addHandler(configuredUploadHandler.handler);
+}
 /* path of log file */
 if(config['PathLog'].match(/^\//))
 	pathLog	= config['PathLog'];
@@ -110,14 +131,17 @@ var optGlobal = { 'pathRoot': acl.dirPathFiles,
 				  'logLevel': logLevel,
 				  'logFormat': logFormat,
 				  'encoding' : 'utf8',
-				  'sysType'  : sysType
+				  'sysType'  : sysType,
+				  'allowAnonymous': allowAnonymous,
+				  'dataConnectionTimeoutMs': dataConnectionTimeoutMs,
+				  'passivePortRange': {min: passivePortMin, max: passivePortMax}
 };
 
 /* for AUTH TLS */
 var cred = tls.createSecureContext({key:  fs.readFileSync(tlsKey),  
 					  			    cert: fs.readFileSync(tlsCert) 
 						           });
-var optTls = { credentials: cred,
+var optTls = { secureContext: cred,
 			   isServer: true,
 			   requestCert: false			
 };
@@ -215,15 +239,14 @@ class Logger {
 		this.logWriter.on('error',function(e) {
 			debugLog('Error: Cannot open log file -> ' + e.message);
 		});
-		this.logWriter.on('open',function() {
-			emitter.on('log',function(level, proc, host, user){
-				if(self.logLevel >= level)
-					self.log(proc, host, user);
-			});
+		emitter.on('log',function(level, proc, host, user){
+			if(self.logLevel >= level)
+				self.log(proc, host, user);
 		});
 	}
 	log(proc, host, user){
-		var logStr = logFormat;
+		if(this.logWriter.destroyed || this.logWriter.writableEnded) return;
+		var logStr = this.logFormat;
 
 		logStr = logStr.replace(/\%t/, (new Date()).toString());
 		logStr = logStr.replace(/\%a/, host);
@@ -231,6 +254,11 @@ class Logger {
 		logStr = logStr.replace(/\%p/, 
 					proc.replace(/^pass (.+)$/i, 'PASS ********'));
 		this.logWriter.write(logStr + '\r\n');
+	}
+	close(){
+		if(this.logWriter && !this.logWriter.destroyed){
+			this.logWriter.end();
+		}
 	}
 }
 
@@ -255,9 +283,8 @@ function formatDate(d){
 **/
 function getDirectoryListSync(dir, fAcl){
 	var files;
-	var listString = '';
 	try {
-		var files = fs.readdirSync(dir);
+		files = fs.readdirSync(dir);
 	}catch(e){
 		debugLog('Cannot read directory: ' + e.message);
 		throw(e);
@@ -265,12 +292,25 @@ function getDirectoryListSync(dir, fAcl){
 	
 	var i = 0;
 	var lines = {};
-	var oLen = 0;
-	var gLen = 0;
-	var sLen = 0; 
 	for(i in files){
 		lines[i] = getDirectoryLineSync(dir, files[i], fAcl);
-		
+	}
+	return formatDirectoryLines(lines);
+}
+
+function getFileListSync(file, fAcl){
+	return formatDirectoryLines({
+		0: getDirectoryLineSync(path.dirname(file), path.basename(file), fAcl)
+	});
+}
+
+function formatDirectoryLines(lines){
+	var listString = '';
+	var oLen = 0;
+	var gLen = 0;
+	var sLen = 0;
+	var i;
+	for(i in lines){
 		if(oLen < lines[i][7]) oLen = lines[i][7];
 		if(gLen < lines[i][8]) gLen = lines[i][8];
 		if(sLen < lines[i][9]) sLen = lines[i][9];
@@ -395,6 +435,7 @@ class TextReader extends Readable {
 class FtpCommandInterpreter extends  emitter{
 	constructor(opts){
 		super();
+		this.allowAnonymous = Boolean(opts && opts.allowAnonymous);
 		this.list = {
 			'quit': this.onQuit,
 			'user': this.onUser,
@@ -444,7 +485,7 @@ class FtpCommandInterpreter extends  emitter{
 		if(p[0] === 'allow'){
 			for( i in cmds) this.disable(cmds[i]);
 		}else if(p[0] === 'deny'){
-			for (key in this.list) disable(key);
+			for (key in this.list) this.disable(key);
 			for( i in cmds) this.enable(cmds[i]);
 		}
 	}
@@ -466,21 +507,28 @@ class FtpCommandInterpreter extends  emitter{
 	onPass(session, param){
 		var self = session.commands;
 		if(session.user && !session.login) {
-			acl.checkPasswdUser(session.user, param, function(uInf){
+			acl.authenticateFtpUser(session.user, param, self.allowAnonymous, function(uInf){
 				if(uInf){
 					session.login = true;
+					session.user = uInf['user'];
 					session.pwd = self.resolvePath(uInf['home'],
 														session.pwd, 
 														session.pathRoot);
 					/* set command permission */
 					if(uInf['permissions'].trim()){
 						self.applyPermissions(uInf['permissions'].trim());
+						session.reply(230);
 					}else{
 						acl.getGroupByGid(uInf['gid'], function(gInf){
+							if(!gInf){
+								session.login = false;
+								session.reply(530);
+								return;
+							}
 							self.applyPermissions(gInf['permissions'].trim());
+							session.reply(230);
 						});
 					}
-					session.reply(230);
 				}else{
 					session.reply(530);
 				}
@@ -495,13 +543,14 @@ class FtpCommandInterpreter extends  emitter{
 		if(!self.checkLogin(session)) return;
 		if(self.checkEpsvAll(session)) return;
 		
-		var p = param.split(',');
+		var p = String(param || '').split(',');
 		var port = (p[4] * 0x100) + ( 1 * p[5]);
+		var address = p[0] +'.' + p[1] +'.' + p[2] +'.' + p[3];
 		if(p[0] >= 0 && p[0] <= 255 && p[1] >= 0 && p[1] <= 255 &&
 		   p[2] >= 0 && p[2] <= 255 && p[3] >= 0 && p[3] <= 255 &&
-		   port > 0 && port <=  65536) {
+		   networkPolicy.isSafeActiveTarget(session.activeAddress, 1, address, port)) {
 
-			session.activeAddress = p[0] +'.' + p[1] +'.' + p[2] +'.' + p[3];
+			session.activeAddress = address;
 		    session.activePort    = port;
 
 			debugLog('PORT -> ip: ' + session.activeAddress + 
@@ -521,7 +570,8 @@ class FtpCommandInterpreter extends  emitter{
 		if(self.checkEpsvAll(session)) return;
 
 		var ip = self.parseExtensions(param);
-		if(ip['af'] == 1 || ip['af'] == 2){
+		if(networkPolicy.isSafeActiveTarget(session.activeAddress,
+												ip['af'], ip['addr'], ip['port'])){
 			session.activeAddress = ip['addr'];
 			session.activePort    = ip['port'];
 			debugLog('ip: ' + session.activeAddress + 
@@ -538,20 +588,25 @@ class FtpCommandInterpreter extends  emitter{
 		if(self.checkEpsvAll(session)) return;
 
 		session.enterPasv(function(conn){
-			conn.listenServer();
-			var bind = conn.pasvServer.address();
-			
-			debugLog('Server address: ' + conn.serverAddr);
-			var ips = 
-				session.splitIPv4Addr(session.trimIPv4MapAddr(conn.serverAddr));
-			if(ips[0] === 0 && ips[1] === 0 && ips[2] === 0 && ips[3] === 0) {
-				session.reply(522, 1, '2');
-				session.exitPasv();
-			}
-
-			session.reply(227, 0, [ips[0],ips[1],ips[2],ips[3],
-										Math.floor(bind['port']/0x100),
-										bind['port'] % 0x100]);
+			conn.listenServer(function(error, bind){
+				if(error){
+					debugLog('Cannot start passive server: ' + error.message);
+					session.exitPasv();
+					session.reply(425);
+					return;
+				}
+				debugLog('Server address: ' + conn.serverAddr);
+				var ips = session.splitIPv4Addr(
+					session.trimIPv4MapAddr(conn.serverAddr)
+				);
+				if(ips[0] === 0 && ips[1] === 0 && ips[2] === 0 && ips[3] === 0) {
+					session.exitPasv();
+					session.reply(522, 1, ['2']);
+					return;
+				}
+				session.reply(227, 0, [ips[0],ips[1],ips[2],ips[3],
+					Math.floor(bind['port']/0x100), bind['port'] % 0x100]);
+			});
 		});
 	}
 	/* EPSV */
@@ -561,16 +616,20 @@ class FtpCommandInterpreter extends  emitter{
 
 		if(!param || param == 1 || param == 2){
 			session.enterPasv(function(conn){
-				conn.listenServer();
-				var bind = conn.pasvServer.address();
-			
-				debugLog('server address: ' + conn.serverAddr);
-
-				session.reply(229, 0, [bind['port']]);
+				conn.listenServer(function(error, bind){
+					if(error){
+						debugLog('Cannot start passive server: ' + error.message);
+						session.exitPasv();
+						session.reply(425);
+						return;
+					}
+					debugLog('server address: ' + conn.serverAddr);
+					session.reply(229, 0, [bind['port']]);
+				});
 			});
 			return;
 		}
-		if(param.search(/^all/i) != -1) {
+		if(String(param || '').search(/^all/i) != -1) {
 			session.epsvAll = true;
 			session.reply(200, 3);
 			return;
@@ -585,7 +644,7 @@ class FtpCommandInterpreter extends  emitter{
         /* open file */
 		var conn = session.getConnection();
 
-		var recvFile = self.resolvePath(self.filterPath(param), session.pwd,
+		var recvFile = self.resolvePath(param, session.pwd,
 												session.pathRoot);
 		/* check access control list */
 		acl.checkAcl(path.dirname(recvFile), session.user, function(rwx){
@@ -595,21 +654,21 @@ class FtpCommandInterpreter extends  emitter{
 			}
 
 			var reader = fs.createReadStream(recvFile);
-		    reader.on('error',function(e){
+			function onInitialReadError(e){
 		            debugLog("No such file: " + e.message );
 		            session.reply(550, 1);
 					if(conn) /* if passive mode */
 						session.pasvConnection.closeServer();
 		            return;
-		    });
+		    }
+		    reader.once('error', onInitialReadError);
 			reader.on('open',function(){
-			
+				reader.removeListener('error', onInitialReadError);
 				if(conn) { /* if passive mode */
 					conn.transmitPasv(reader, function(replyCode, branch){
 						session.reply(replyCode, branch);
 					});
 				}else{
-					session.reply(150);	
 					session.createDataConnection(false).transmit(reader,
 													function(replyCode, branch){
 						session.reply(replyCode, branch);
@@ -626,7 +685,7 @@ class FtpCommandInterpreter extends  emitter{
 		/* file for write */
 		var conn = session.getConnection();
 
-		var storFile = self.resolvePath(self.filterPath(param), session.pwd,
+		var storFile = self.resolvePath(param, session.pwd,
 												session.pathRoot);
 
 		/* check access control list */
@@ -635,35 +694,59 @@ class FtpCommandInterpreter extends  emitter{
 					session.reply(550, 2);
 					return;
 				}
-		    var writer = fs.createWriteStream(storFile);
-		    writer.on('error',function(e){
+			var uploadTarget = new UploadTarget(storFile);
+		    var writer = uploadTarget.createWriteStream();
+			function onInitialWriteError(e){
 		            debugLog("Cannot create file: "  + e.message );
+					try { uploadTarget.cleanup(); } catch (cleanupError) {
+						debugLog('Cannot remove partial upload: ' + cleanupError.message);
+					}
 		            session.reply(521);
 					if(conn) /* if passive mode */
 						session.pasvConnection.closeServer();
 		            return;
-		    });
+		    }
+		    writer.once('error', onInitialWriteError);
 
 			writer.on('open',function(){
-				/* do it now */
+				writer.removeListener('error', onInitialWriteError);
+				function onTransferReply(replyCode, branch, error){
+					if(replyCode < 200){
+						session.reply(replyCode, branch);
+						return;
+					}
+					if(replyCode === 226){
+						try {
+							uploadTarget.commit();
+							session.reply(226);
+							session.emit('stored', session.user, storFile,
+								writer.bytesWritten);
+							return;
+						} catch (commitError) {
+							error = commitError;
+							replyCode = 451;
+						}
+					}
+					try { uploadTarget.cleanup(); } catch (cleanupError) {
+						debugLog('Cannot remove partial upload: ' + cleanupError.message);
+					}
+					if(error) debugLog('Upload failed: ' + error.message);
+					session.reply(replyCode, branch);
+				}
 				if(conn){ /* if passive mode */
-					conn.receivePasv(writer, function(replyCode, branch){
-						session.reply(replyCode, branch);
-					}, storFile, session.user);
+					conn.receivePasv(writer, onTransferReply);
 				}else{
-					session.createDataConnection(false).receive(writer, 
-						function(replyCode, branch){ 
-						session.reply(replyCode, branch);
-					}, storFile, session.user);
+					session.createDataConnection(false).receive(writer,
+						onTransferReply);
 				}
 			});
 		});
 	}
 	/* LIST */
 	onList(session,param){
-		/* ignore option */
-		var d = param.replace(/-.*\s/, '');
-		    d = d.replace(/-.*$/, '');
+		/* Ignore only leading option tokens; hyphens inside paths are valid. */
+		var d = String(param || '').trim().replace(/^(?:-\S+\s+)+/, '');
+		if(/^\-\S+$/.test(d)) d = '';
 		session.commands.onFileList(session, d,true);
 	}
 	onNlst(session,param){
@@ -674,50 +757,64 @@ class FtpCommandInterpreter extends  emitter{
 		var self = session.commands;
 		if(!self.checkLogin(session)) return;
 
-		/* Read directory */
+		/* Read a directory or a single path queried before an upload. */
 		var conn = session.getConnection();
 
-		var directory = self.resolvePath(self.filterPath(param), session.pwd,
+		var target = self.resolvePath(param, session.pwd,
 												session.pathRoot);
-		if(directory.length === 0) directory = './';
-		/* check access control list */
-		acl.checkAcl(directory, session.user, function(rwx){
-			if(rwx.search(/r/) == -1) {
-				session.reply(550, 2);
+		fs.stat(target, function(statError, stat){
+			if(statError){
+				debugLog('Cannot list path: ' + statError.message);
+				session.reply(550);
+				if(conn) conn.closeServer();
 				return;
 			}
-			var list = '';
-			if(!flag){
-				fs.readdir(directory , function(err,files){
-					if(err){
-						debugLog("Got error: " + err.message );
-						session.reply('550');
-						if(conn) /* if passive mode */
-							session.pasvConnection.closeServer();
+			var isDirectory = stat.isDirectory();
+			var aclDirectory = isDirectory ? target : path.dirname(target);
+			/* Files inherit the ACL of their containing directory. */
+			acl.checkAcl(aclDirectory, session.user, function(rwx){
+				if(rwx.search(/r/) == -1) {
+					session.reply(550, 2);
+					if(conn) conn.closeServer();
+					return;
+				}
+				var list = '';
+				if(!flag){
+					if(!isDirectory){
+						_transmit(path.basename(target) + '\r\n');
 						return;
-					}else{
-						for( var i in files){
-							if(!files[i].match(/^\./))
-									list += files[i] + '\r\n';
+					}
+					fs.readdir(target , function(err,files){
+						if(err){
+							debugLog("Got error: " + err.message );
+							session.reply('550');
+							if(conn) conn.closeServer();
+							return;
+						}else{
+							for( var i in files){
+								if(!files[i].match(/^\./))
+										list += files[i] + '\r\n';
+							}
+							_transmit(list);
+							return;
 						}
-						_transmit(list);
-						return;
-					}
-				});
-			}else{
-				acl.getAclOwners(directory,function(rcAcl){		
-					try{
-						_transmit(getDirectoryListSync(directory, rcAcl));
-						return;
-					}catch(e){
-						debugLog("Got error: " + e.message );
-						session.reply('550');
-						if(conn) /* if passive mode */
-							session.pasvConnection.closeServer();
-						return;
-					}
-				});
-			}
+					});
+				}else{
+					acl.getAclOwners(aclDirectory,function(rcAcl){
+						try{
+							_transmit(isDirectory
+								? getDirectoryListSync(target, rcAcl)
+								: getFileListSync(target, rcAcl));
+							return;
+						}catch(e){
+							debugLog("Got error: " + e.message );
+							session.reply('550');
+							if(conn) conn.closeServer();
+							return;
+						}
+					});
+				}
+			});
 		});
 
 		function _transmit(list){
@@ -729,7 +826,6 @@ class FtpCommandInterpreter extends  emitter{
 					session.reply(replyCode, branch);
 				});
 			}else{
-				session.reply(150);	
 				session.createDataConnection(false).transmit(reader,
 											function(replyCode, branch){
 					session.reply(replyCode, branch);
@@ -747,7 +843,7 @@ class FtpCommandInterpreter extends  emitter{
         /* open file */
 		var conn = session.getConnection();
 
-		var deleFile = self.resolvePath(self.filterPath(param), session.pwd,
+		var deleFile = self.resolvePath(param, session.pwd,
 												session.pathRoot);
 		/* check access control list */
 		acl.checkAcl(path.dirname(deleFile), session.user, function(rwx){
@@ -773,7 +869,7 @@ class FtpCommandInterpreter extends  emitter{
 		/* Read directory */
 		var conn = session.getConnection();
 
-		var directory = self.resolvePath(self.filterPath(param), session.pwd,
+		var directory = self.resolvePath(param, session.pwd,
 												session.pathRoot);
 		/* check access control list */
 		acl.checkAcl(path.dirname(directory), session.user, function(rwx){
@@ -803,7 +899,7 @@ class FtpCommandInterpreter extends  emitter{
 		/* Read directory */
 		var conn = session.getConnection();
 
-		var directory = self.resolvePath(self.filterPath(param), session.pwd,
+		var directory = self.resolvePath(param, session.pwd,
 												session.pathRoot);
 		/* check access control list */
 		acl.checkAcl(directory, session.user, function(rwx){
@@ -848,13 +944,12 @@ class FtpCommandInterpreter extends  emitter{
 		session.reply(257, 1, [ '\"' + displayPath + '\"' ] );
 	}
 	/* CWD  */
-	onCwd(session, param, flag){ /* if flag is true, no path filter */
+	onCwd(session, param){
 		var self = session.commands;
 		if(!self.checkLogin(session)) return;
 
-		var chPath = self.resolvePath(flag ? param : self.filterPath(param),
-												session.pwd,
-												session.pathRoot);
+		var chPath = self.resolvePath(param, session.pwd,
+											session.pathRoot);
 		/* check access control list */
 		acl.checkAcl(chPath, session.user, function(rwx){
 			if(rwx.search(/r/) == -1) {
@@ -884,16 +979,30 @@ class FtpCommandInterpreter extends  emitter{
 
 		var cdup = '..';
 		if(session.pwd === session.pathRoot) cdup = '';
-		self.onCwd(session, cdup, true);
+		self.onCwd(session, cdup);
 	}
 	/* AUTH(TLS) */
 	onAuth(session, param){
-		if(param.match(/^tls$/i)){
+		if(String(param || '').match(/^tls$/i)){
+			session.holdCommand = true;
+			session.commandQueue = [];
+			session.emit('preparetls');
 			session.reply(234, 0,['TLS']);
-			session.tlsSocket = new tls.TLSSocket(session.socket, optTls);
+			session.tlsSocket = new tls.TLSSocket(session.socket, {
+				isServer: true,
+				secureContext: cred
+			});
+			var handshakeTimer = setTimeout(function(){
+				session.tlsSocket.destroy(new Error('TLS handshake timed out'));
+			}, 30000);
 			session.tlsSocket.on('secure',function(){
+				clearTimeout(handshakeTimer);
 				debugLog('TLS negotiation completed.');
 				session.enterTls();
+			});
+			session.tlsSocket.on('error', function(error){
+				clearTimeout(handshakeTimer);
+				debugLog('TLS negotiation failed: ' + error.message);
 			});
 			return;
 		}
@@ -901,7 +1010,7 @@ class FtpCommandInterpreter extends  emitter{
 	}
 	/* PBSZ */
 	onPbsz(session, param){
-		if(session.isTls && param.match(/^0$/i)) {
+		if(session.isTls && String(param || '').match(/^0$/i)) {
 			session.reply(200);
 			return;
 		}
@@ -913,7 +1022,13 @@ class FtpCommandInterpreter extends  emitter{
 	}
 	/* PROT */
 	onProt(session, param){
-		if(session.isTls && param.match(/^p$/i)) { 
+		if(session.isTls && String(param || '').match(/^p$/i)) {
+			session.dataTls = true;
+			session.reply(200);
+			return;
+		}
+		if(session.isTls && String(param || '').match(/^c$/i)) {
+			session.dataTls = false;
 			session.reply(200);
 			return;
 		}
@@ -930,7 +1045,7 @@ class FtpCommandInterpreter extends  emitter{
 	/* OPTS */
 	onOpts(session, param){
 		/* always in utf8 mode */
-		var q = param.split(' ');
+		var q = String(param || '').split(' ');
 		if(q[0] && q[0].match(/utf8/i)){
 			if(q[1] && q[1].match(/on/i)){
 				session.reply(200);
@@ -957,17 +1072,7 @@ class FtpCommandInterpreter extends  emitter{
 		return false;
 	}
 	resolvePath(input, pwd, pathRoot){
-		if(input.match(/^\/.*/)) return pathRoot + input;
-		return path.join(pwd, input);
-	}
-	filterPath(targetPath){
-		var r = targetPath;
-		r = r.replace(/\.\.\//g,'');
-		r = r.replace(/^\.\.$/g,'');
-		r = r.replace(/\/\./g,'');
-		r = r.replace(/^\./g,'');
-        debugLog('path name filtered: ' + targetPath + '->' + r);
-		return r;
+		return safePath.resolveWithinRoot(pathRoot, pwd, input);
 	}
 	chrootPath(targetPath, rootPath){
 		var r =  targetPath;
@@ -981,285 +1086,276 @@ class FtpCommandInterpreter extends  emitter{
 		return r;
 	}
 	parseExtensions(cmd){ /* rfc 2428 */
-		var p = cmd.split('|');
+		var p = String(cmd || '').split('|');
 		if (p.length == 5)
-			return {'af' : p[1], 'addr' : p[2], 'port' : p[3]};
+			return {'af' : p[1], 'addr' : p[2], 'port' : Number(p[3])};
 		else return {'af' : 0, 'addr' : 0, 'port' : 0}; /* parse error */
 	}
 
 }
 
-class FtpDataConnection extends  emitter {
+class FtpDataConnection extends emitter {
 	constructor(addr, port, opt){
 		super();
+		opt = opt || {};
 		this.remoteAddr = addr;
 		this.remotePort = port;
-		this.isPasv = false;
-		this.isTls  = opt['isTls'];
-		this.af     = 1;
-		this.serverAddr = '0.0.0.0';
-		this.serverPort = 0;
-		this.rangePort = {min: 30001, max: 39999}
-		this.pasvServer;
-		this.pasvClient;
-		if(opt && 'isPasv' in opt && opt['isPasv']){	
-			this.isPasv = true;
-			if(opt['af'])   this.af = opt['af'];
-			if(opt['addr']) this.serverAddr = opt['addr'];
-			if(opt['rangePort']) this.rangePort = opt['rangePort'];
-			this.serverPort = this.randPort();
-		}
-
-		debugLog('FtpDataConnection initilized.');
-		debugLog('  remoteAddr = ' + this.remoteAddr);
-		debugLog('  remotePort = ' + this.remotePort);
-		debugLog('  af         = ' + this.af);
-		debugLog('  serverAddr = ' + this.serverAddr);
-		debugLog('  serverPort = ' + this.serverPort);
+		this.isPasv = Boolean(opt['isPasv']);
+		this.isTls = Boolean(opt['isTls']);
+		this.af = opt['af'] || 1;
+		this.serverAddr = opt['addr'] || '0.0.0.0';
+		this.rangePort = opt['rangePort'] || {min: 30001, max: 39999};
+		this.serverPort = this.isPasv ? this.randPort() : 0;
+		this.timeoutMs = opt['timeoutMs'] || 30000;
+		this.pasvServer = undefined;
+		this.pasvClient = undefined;
+		this.state = this.isPasv ? 'idle' : 'connecting';
 	}
-	
-	/* Active mode data transmit */
+
 	transmit(reader, cbReply){
 		var self = this;
-		var sockClr = net.connect(this.remotePort, this.remoteAddr, 
-															function() {
-			if(self.isTls) {
-				debugLog('TLS wrapping socket ...');
-				var sockTls = new tls.TLSSocket(sockClr, optTls);
-				sockTls.on('secure', function() {
-					debugLog('TLS data connection is established.');
-					onConnect(sockTls);
-				});
-			}else{
-				onConnect(sockClr);
+		var terminal = this.onceTerminal(cbReply);
+		cbReply(150);
+		this.connectActive(function(error, socket){
+			if(error){
+				reader.destroy();
+				return terminal(425, error);
 			}
-        });
-		
-		function onConnect(sock){
-			reader.pipe(sock);
-
-            reader.on('error',function(e){
-            	debugLog('error@transmit->reader.on-> ' + e.message);
-                cbReply(426);
-                sock.end();
-                return;
-            });
-
-            reader.on('end', function(){
-                cbReply(250);
-                return;
-            });
-
-		}
-		sockClr.on('error',function(e){
-        	debugLog('error@transmit->sock.on-> ' + e.message);
-            cbReply(425);
-            return;
-
-        });
-	}
-
-	/* Active mode data receive */
-	receive(writer, cbReply, filename, user){
-		var self = this;
-
-    	var sockClr = net.connect(this.remotePort, this.remoteAddr ,
-															 function() {
-			cbReply(125);
-			if(self.isTls){
-				debugLog('TLS wrapping socket ...');
-				var sockTls = new tls.TLSSocket(sockClr, optTls);
-				sockTls.on('secure', function() {
-					debugLog('TLS data connection is established.');
-					onConnect(sockTls);
-				});
-			}else{
-				onConnect(sockClr);
-			}
-    	});
-
-		function onConnect(sock){
-            	sock.pipe(writer);
-
-            	writer.on('error',function(e){
-                	debugLog('error@receive->writer.on-> ' + e.message);
-                	cbReply(426);
-                	sock.end();
-               	 	return;
-            	});
-
-            	sock.on('end', function(e){
-                	cbReply(250);
-					self.emit('stored',user, filename, writer.bytesWritten);
-                	return;
-            	});
-		}
-    	sockClr.on('error',function(e){
-        	debugLog('error@receive->sock.on-> ' + e.message);
-        	cbReply('425');
-        	return;
-    	});
-	}
-
-	/*   Passive mode data exchange 
-     *   create one server by one data exchange session.
-     *   Server will be closed when the session has been ended
-     **/
-	/* Passive mode data transmit */
-	transmitPasv(reader, cbReply, flag){
-
-		var self = this;
-		
-		/* Client has not yet connected */
-		if(!this.pasvClient){
-			this.on('connect', function(){
-				self.transmitPasv(reader, cbReply);
-			});
-			return;
-		}
-		
-        cbReply(125);
-
-		reader.pipe(this.pasvClient, { end: false });
-
-        this.pasvClient.on('error',function(e){
-            debugLog('error@transmitPasv->pasvClient.on-> ' + e.message);
-            cbReply(426);
-            /* close server */
-			self.closeServer();
-            return;
-        });
-
-        reader.on('error',function(e){
-            debugLog('error@transmitPasv->reader.on-> ' + e.message);
-            cbReply(451);
-            self.pasvClient.end();
-            /* close server */
-			self.closeServer();
-            return;
-        });
-
-        reader.on('end', function(){
-	    	debugLog('reader end');	
-			/* delay for tls*/
-			setTimeout(function(){
-		        /* close server */
-				self.pasvClient.end();
-				self.closeServer();
-
-				cbReply(250);
-			},100);
-            return;
-        });
-		/* error with me ! */
-        this.pasvServer.on('error',function(e){
-            debugLog('error@transmitPasv->pasvServer.on-> ' + e.message);
-            cbReply(426);
-            self.closeServer();
-            return;
-        });
-
-	}
-	/* Passive mode data receive */
-	receivePasv(writer, cbReply, filename, user){
-
- 		var self  = this;
-
-		/* Client has not yet connected */
-		if(!this.pasvClient){
-			this.on('connect', function(){
-				self.receivePasv(writer, cbReply,filename, user);
-			});
-			debugLog('Client has not yet connected, wait to connect');
-			return;
-		}
-		
-        cbReply(125);
-		this.pasvClient.pipe(writer);
-
-        this.pasvClient.on('error',function(e){
-            debugLog('error@receivePasv->pasvClient.on-> ' + e.message);
-            cbReply(426);
-            /* close server */
-			self.closeServer();
-			writer.end();
-            return;
-        });
-
-        writer.on('error',function(e){
-            debugLog('error@receivePasv->writer.on-> ' + e.message);
-            cbReply(451);
-            self.pasvClient.end();
-            /* close server */
-			self.closeServer();
-            return;
-        });
-		
-        this.pasvClient.on('end', function(){
-	    debugLog('pasvClient end');
-            cbReply(250);
-			/* XXX require delay time to emit correct count of written bytes */
-			setTimeout(function(){
-				self.emit('stored',user, filename, writer.bytesWritten);
-			}, emitDelayTime);			
-            /* close server */
-			self.closeServer();
-            return;
-        });
-		/* error with me! */
-        this.pasvServer.on('error',function(e){
-            debugLog('error@receivePasv->pasvServer.on-> ' + e.message);
-            cbReply(426);
-            self.closeServer();
-            return;
-        });
-
-	}
-	/* create server */
-	createServer(){
-		var self = this;
-		var port = this.serverPort;
-		if(self.isTls) {
-			this.pasvServer = net.createServer(function(client){
-				onConnect(new tls.TLSSocket(client, optTls));
-			});
-		}else{
-			this.pasvServer = net.createServer(function(client){
-				onConnect(client);
-			});
-		}
-		function onConnect(client){		
- 			self.pasvClient = client;
-			debugLog('Connect from ' + self.pasvClient.remoteAddress + 
-														' on data port.');
-			self.emit('connect');
-			self.pasvClient.on('end',function(){
-				debugLog('Close connection of data port for ' + 
-										self.pasvClient.remoteAddress );
-			}); 			
-		}
-	}
-	/* listen server */
-	listenServer(){
-		/* todo: Retry when port is in use*/
-		var port = this.serverPort;
-		this.pasvServer.listen(this.serverPort,function() {
-			debugLog('Server for data trasfer listening on ' 
-							+ port);
+			self.runPipeline(reader, socket, terminal);
 		});
 	}
-	/* exitting passive mode */
-	closeServer(){
-		debugLog('Closing passive mode server.');
-		this.pasvServer.close();
-		this.isPasv = false;
-	}
-	/* create randam port number */
-	randPort() {
-        return Math.floor(Math.random()*(this.rangePort['max'] - 
-							this.rangePort['min']) + 1) + this.rangePort['min'];
+
+	receive(writer, cbReply){
+		var self = this;
+		var terminal = this.onceTerminal(cbReply);
+		cbReply(150);
+		this.connectActive(function(error, socket){
+			if(error){
+				writer.destroy();
+				return terminal(425, error);
+			}
+			self.runPipeline(socket, writer, terminal);
+		});
 	}
 
+	transmitPasv(reader, cbReply){
+		var self = this;
+		var terminal = this.onceTerminal(cbReply);
+		cbReply(this.pasvClient ? 125 : 150);
+		this.waitForPassiveClient(function(error, socket){
+			if(error){
+				reader.destroy();
+				return terminal(425, error);
+			}
+			self.runPipeline(reader, socket, function(code, pipelineError){
+				self.finishPassive();
+				terminal(code, pipelineError);
+			});
+		});
+	}
+
+	receivePasv(writer, cbReply){
+		var self = this;
+		var terminal = this.onceTerminal(cbReply);
+		cbReply(this.pasvClient ? 125 : 150);
+		this.waitForPassiveClient(function(error, socket){
+			if(error){
+				writer.destroy();
+				return terminal(425, error);
+			}
+			self.runPipeline(socket, writer, function(code, pipelineError){
+				self.finishPassive();
+				terminal(code, pipelineError);
+			});
+		});
+	}
+
+	connectActive(callback){
+		var self = this;
+		var completed = false;
+		var socket = net.connect(this.remotePort, this.remoteAddr);
+		var timer = setTimeout(function(){
+			finish(new Error('Active data connection timed out'));
+			socket.destroy();
+		}, this.timeoutMs);
+		function finish(error, connectedSocket){
+			if(completed) return;
+			completed = true;
+			clearTimeout(timer);
+			callback(error, connectedSocket);
+		}
+		socket.once('error', finish);
+		socket.once('connect', function(){
+			socket.removeListener('error', finish);
+			socket.setTimeout(self.timeoutMs, function(){
+				socket.destroy(new Error('Active data connection became idle'));
+			});
+			self.activeClient = socket;
+			self.wrapTls(socket, function(error, connectedSocket){
+				if(!error) self.activeClient = connectedSocket;
+				finish(error, connectedSocket);
+			});
+		});
+	}
+
+	createServer(){
+		var self = this;
+		this.pasvServer = net.createServer(function(socket){
+			if(networkPolicy.normalizeAddress(socket.remoteAddress) !==
+				networkPolicy.normalizeAddress(self.remoteAddr) || self.pasvClient){
+				socket.destroy();
+				return;
+			}
+			self.stopListening();
+			socket.setTimeout(self.timeoutMs, function(){
+				socket.destroy(new Error('Passive data connection became idle'));
+			});
+			self.wrapTls(socket, function(error, connectedSocket){
+				if(error){
+					self.emit('connectionError', error);
+					return;
+				}
+				self.pasvClient = connectedSocket;
+				self.state = 'connected';
+				self.emit('connect', connectedSocket);
+			});
+		});
+	}
+
+	listenServer(callback, attempts){
+		var self = this;
+		var remaining = attempts || 10;
+		this.state = 'listening';
+		function attempt(){
+			function onError(error){
+				self.pasvServer.removeListener('listening', onListening);
+				if(error.code === 'EADDRINUSE' && remaining > 1){
+					remaining--;
+					self.serverPort = self.randPort();
+					setImmediate(attempt);
+					return;
+				}
+				self.state = 'failed';
+				callback(error);
+			}
+			function onListening(){
+				self.pasvServer.removeListener('error', onError);
+				var address = self.pasvServer.address();
+				self.serverPort = address.port;
+				callback(undefined, address);
+			}
+			self.pasvServer.once('error', onError);
+			self.pasvServer.once('listening', onListening);
+			self.pasvServer.listen(self.serverPort, self.serverAddr);
+		}
+		attempt();
+	}
+
+	waitForPassiveClient(callback){
+		var self = this;
+		if(this.pasvClient){
+			callback(undefined, this.pasvClient);
+			return;
+		}
+		var completed = false;
+		var timer = setTimeout(function(){
+			finish(new Error('Passive data connection timed out'));
+			self.closeServer();
+		}, this.timeoutMs);
+		function finish(error, socket){
+			if(completed) return;
+			completed = true;
+			clearTimeout(timer);
+			self.removeListener('connect', onConnect);
+			self.removeListener('connectionError', onError);
+			callback(error, socket);
+		}
+		function onConnect(socket){ finish(undefined, socket); }
+		function onError(error){ finish(error); }
+		this.once('connect', onConnect);
+		this.once('connectionError', onError);
+	}
+
+	wrapTls(socket, callback){
+		if(!this.isTls){
+			callback(undefined, socket);
+			return;
+		}
+		var completed = false;
+		var secureSocket = new tls.TLSSocket(socket, {
+			isServer: true,
+			secureContext: cred
+		});
+		var timer = setTimeout(function(){
+			secureSocket.destroy(new Error('TLS data handshake timed out'));
+		}, this.timeoutMs);
+		function finish(error){
+			if(completed) return;
+			completed = true;
+			clearTimeout(timer);
+			callback(error, error ? undefined : secureSocket);
+		}
+		secureSocket.once('secure', function(){ finish(); });
+		secureSocket.once('error', function(error){
+			finish(error);
+		});
+	}
+
+	runPipeline(source, destination, callback){
+		var self = this;
+		this.state = 'transferring';
+		pipeline(source, destination, function(error){
+			self.activeClient = undefined;
+			self.state = error ? 'failed' : 'completed';
+			callback(error ? 426 : 226, error);
+		});
+	}
+
+	onceTerminal(callback){
+		var completed = false;
+		return function(code, error){
+			if(completed) return;
+			completed = true;
+			if(error) debugLog('Data transfer failed: ' + error.message);
+			callback(code, undefined, error);
+		};
+	}
+
+	stopListening(){
+		if(this.pasvServer && this.pasvServer.listening){
+			this.pasvServer.close(function(){});
+		}
+	}
+
+	finishPassive(){
+		this.stopListening();
+		this.pasvClient = undefined;
+		this.isPasv = false;
+		this.state = 'completed';
+	}
+
+	closeServer(){
+		if(this.isPasv && !this.pasvClient){
+			this.emit('connectionError', new Error('Passive data connection closed'));
+		}
+		this.stopListening();
+		if(this.pasvClient && !this.pasvClient.destroyed){
+			this.pasvClient.destroy();
+		}
+		if(this.activeClient && !this.activeClient.destroyed){
+			this.activeClient.destroy();
+		}
+		this.pasvClient = undefined;
+		this.activeClient = undefined;
+		this.isPasv = false;
+		this.state = 'closed';
+	}
+
+	randPort(){
+		return Math.floor(Math.random() *
+			(this.rangePort['max'] - this.rangePort['min'] + 1)) +
+			this.rangePort['min'];
+	}
 }
 
 class FtpSession extends emitter {
@@ -1280,7 +1376,12 @@ class FtpSession extends emitter {
 		this.clrSocket = this.socket;
 		this.tlsSocket = undefined;
 		this.isTls  = false;
-		this.clReq  = '';
+		this.dataTls = false;
+		this.controlParser = new ftpControl.FtpControlParser();
+		this.commandQueue = [];
+		this.commandInFlight = false;
+		this.closing = false;
+		this.holdCommand = false;
 		this.user	= '';
 		this.login  = false;
 		if(opt && 'pathRoot' in opt)
@@ -1300,8 +1401,14 @@ class FtpSession extends emitter {
 		this.activePort = DEFAULT_DATA_PORT;
 		/* passive mode */
 		this.pasvConnection =undefined;
+		this.activeDataConnection = undefined;
+		this.dataConnectionTimeoutMs = opt && opt['dataConnectionTimeoutMs'];
+		this.passivePortRange = opt && opt['passivePortRange'];
+		this.cleanedUp = false;
 		/* Command Interpreter */
-		this.commands = new FtpCommandInterpreter();
+		this.commands = new FtpCommandInterpreter({
+			allowAnonymous: opt && opt['allowAnonymous']
+		});
 		if(opt && 'sysType' in opt)
 			this.sysType = opt['sysType'];
 		else this.sysType = os.type();
@@ -1317,6 +1424,8 @@ class FtpSession extends emitter {
 		});
 
 		this.commands.on('quit', function(){
+			self.closing = true;
+			self.commandQueue = [];
 			self.reply(221);
 			self.socket.end();
 		});
@@ -1327,46 +1436,85 @@ class FtpSession extends emitter {
 		debugLog('  rootPath ='  + this.pathRoot);
 		debugLog('  pwd = ' +this.pwd);
 		
-		setTimeout(function() { 
-			self.emit('log', 1, 
-			   		  'Ftp session started(50ms delay)' ,
-					  self.activeAddress, self.user);
-		});
+		self.emit('log', 1, 'Ftp session started',
+			self.activeAddress, self.user);
 	}
 
 	onCleanUp(){
+		if(this.cleanedUp) return;
+		this.cleanedUp = true;
+		this.closing = true;
+		this.commandQueue = [];
 		debugLog('Session has been closed. clean up.');
 		this.emit('log', 1, 'Ftp session ended' ,
 						this.activeAddress, this.user);
 		if(this.pasvConnection) {
 			this.pasvConnection.closeServer();
 		}
+		if(this.activeDataConnection) {
+			this.activeDataConnection.closeServer();
+		}
+		if(this.logger) this.logger.close();
+	}
+
+	shutdown(){
+		this.onCleanUp();
+		if(this.socket && !this.socket.destroyed){
+			this.socket.end('421 Service shutting down.\r\n');
+		}
 	}
 
 	parseClientReq(chunk) {
-		this.clReq += chunk;
-		if(this.clReq.search(/^.+\r\n/) === -1)  return;
-		debugLog('parseClientReq: ' + this.clReq.trim());
-		this.emit('log', 3, this.clReq.trim(),this.activeAddress, this.user);
-		var n = 0;
- 	    if(this.clReq.search(/^.{3}[ \t\r\n]/i) != -1) n = 3; 
-		if(this.clReq.search(/^.{4}[ \t\r\n]/i) != -1) n = 4;
+		var lines;
+		try {
+			lines = this.controlParser.push(chunk);
+		} catch (e) {
+			debugLog(e.message);
+			this.closing = true;
+			this.socket.end('421 FTP control input exceeded its limit.\r\n');
+			return;
+		}
+		for(var i = 0; i < lines.length; i++) {
+			this.commandQueue.push(lines[i]);
+		}
+		if(this.commandQueue.length > 100) {
+			this.closing = true;
+			this.commandQueue = [];
+			this.socket.end('421 Too many queued FTP commands.\r\n');
+			return;
+		}
+		this.processNextCommand();
+	}
 
-		if(!n) 	{
+	processNextCommand(){
+		if(this.commandInFlight || this.closing || this.commandQueue.length === 0) return;
+		var line = this.commandQueue.shift();
+		var logLine = ftpControl.redactCommandLine(line);
+		debugLog('parseClientReq: ' + logLine);
+		this.emit('log', 3, logLine, this.activeAddress, this.user);
+		var parsed = ftpControl.parseCommandLine(line);
+		this.commandInFlight = true;
+		if(!parsed) {
 			this.reply(500);
 			return;
 		}
-
-		this.dispatchProccess(this.clReq.substr(0, n), 
-							  this.clReq.slice(n + 1,-2));
-		
+		this.dispatchProccess(parsed.command, parsed.parameter);
 	}
 	
 	dispatchProccess(_command, _param){
 		for(var cmd in this.commands.list) {
 			if(_command.search(new RegExp('^' + cmd, 'i')) != -1 &&
 											this.commands.list[cmd]) {
-				this.commands.list[cmd](this, _param);
+				try {
+					this.commands.list[cmd](this, _param);
+				} catch (e) {
+					if (e && e.code === 'ERR_PATH_OUTSIDE_ROOT') {
+						debugLog(e.message);
+						this.reply(550, 2);
+						return;
+					}
+					throw e;
+				}
 				return;
 			}
 		}
@@ -1375,14 +1523,10 @@ class FtpSession extends emitter {
 		this.reply(502);
 	}
 
-	clearCmdBuffer(){
-		this.clReq = '';
-	}
-
 	reply(code, branch, args) {
+		if(this.cleanedUp) return;
 		var x = 0;
 		(branch) ? x = code*100 + branch : x = code;
-		this.clearCmdBuffer();
 
 		var re = /\%[ds]/;
 		var replyStr = REPLY_CODES[x];
@@ -1400,9 +1544,10 @@ class FtpSession extends emitter {
 		this.emit('log', 3, code + " " + 
 						replyStr.replace(/\r\n/g,'[CRCF]'),
 							this.activeAddress, this.user);
-		if(this.isPasv && this.pasvConnection) {
-			debugLog('emit replied');
-			this.pasvConnection.emit('replied', code);
+		if(Number(code) >= 200 && this.commandInFlight && !this.holdCommand) {
+			this.commandInFlight = false;
+			var self = this;
+			setImmediate(function(){ self.processNextCommand(); });
 		}
 		return;
 
@@ -1425,7 +1570,9 @@ class FtpSession extends emitter {
 	createDataConnection(isPasv){
 		var self = this;
 		var opt = {'isPasv': isPasv ,
-		           'isTls': this.isTls};
+		           'isTls': this.dataTls,
+		           'timeoutMs': this.dataConnectionTimeoutMs,
+		           'rangePort': this.passivePortRange};
 		if(this.af === 2 && this.detectAddress(this.socket.localAddress) > 4 ) {
 			opt['af'] = 2;
 			opt['addr'] = this.socket.localAddress;
@@ -1441,6 +1588,9 @@ class FtpSession extends emitter {
 			this.pasvConnection = conn;
 			this.pasvConnection.createServer();
 		}
+		else {
+			this.activeDataConnection = conn;
+		}
 		/* event triggered */
 		conn.on('stored',function(user,fname,bytes){
 			self.emit('stored', user, fname, bytes);
@@ -1448,7 +1598,7 @@ class FtpSession extends emitter {
 		return conn;
 	}
 	getConnection(){ 
-		if(this.isPasv) return this.pasvConnection;
+		if(this.isPasv()) return this.pasvConnection;
 		return undefined;
 	}
 	/* TLS */
@@ -1456,6 +1606,12 @@ class FtpSession extends emitter {
 		this.socket = this.tlsSocket;
 		this.emit('starttls',this.tlsSocket);
 		this.isTls = true;
+		this.holdCommand = false;
+		if(this.commandInFlight){
+			this.commandInFlight = false;
+			var self = this;
+			setImmediate(function(){ self.processNextCommand(); });
+		}
 	}
 	/* XXX */
 	trimIPv4MapAddr(mapAddr){
@@ -1481,21 +1637,28 @@ class FtpSession extends emitter {
 }
 
 
+var sessions = new Set();
+
 function connectionListener(socket){
 	debugLog('connect from client.');
 	var session = new FtpSession(socket, optGlobal);
+	sessions.add(session);
 
 	session.on('stored',function(user, fname, bytes){
 		debugLog('By ' + user + ', '+ fname +
 					 ' has been stored. File size: ' + bytes + 'bytes');
-		/* code to do when file uploaded */
+		setImmediate(function() {
+			uploadEventBus.publish({ user: user, path: fname, bytes: bytes });
+		});
 	});
 
 	function soketOnData(chunk){
 		session.parseClientReq(chunk);
 	}
+	session.on('preparetls',function(){
+		socket.removeListener('data', soketOnData);
+	});
 	session.on('starttls',function(tlsSocket){
-		socket.removeAllListeners('data');
 		tlsSocket.on('data', soketOnData);
 	});
 
@@ -1505,10 +1668,14 @@ function connectionListener(socket){
 	socket.on('end',function(){
 		debugLog(socket.remoteAddress + ' closed connection.');
 	});
+	socket.on('close',function(){
+		sessions.delete(session);
+	});
 }
 
 
 var server = net.createServer(connectionListener);
+var triedAlternativePort = false;
 ctrlPort = ctrlPort ? ctrlPort : DEFAULT_CTRL_PORT;
 server.listen(ctrlPort);
 
@@ -1517,11 +1684,25 @@ server.on('listening',function(){
 						server.address()['port']);
 });
 server.on('error',function(e){
-		console.log('Error: Cannot use this port(' + ctrlPort + ') ');
-		debugLog(e.message);
-		console.log('       Trying alternative port.');
-		server.listen(ALT_CTRL_PORT);
+		console.error('Error: Cannot listen on port ' + ctrlPort + ': ' + e.message);
+		if(!triedAlternativePort && ctrlPort !== ALT_CTRL_PORT){
+			triedAlternativePort = true;
+			ctrlPort = ALT_CTRL_PORT;
+			console.error('       Trying alternative port ' + ALT_CTRL_PORT + '.');
+			server.listen(ALT_CTRL_PORT);
+			return;
+		}
+		process.exitCode = 1;
 })
 
-
-
+var shuttingDown = false;
+function shutdown(){
+	if(shuttingDown) return;
+	shuttingDown = true;
+	server.close();
+	for(var session of sessions){
+		session.shutdown();
+	}
+}
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);

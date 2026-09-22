@@ -3,6 +3,10 @@ logs
 *.log
 npm-debug.log*
 
+# Local TLS development credentials
+etc/*.pem
+etc/*.csr
+
 # Runtime data
 pids
 *.pid

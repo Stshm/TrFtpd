@@ -1,5 +1,4 @@
 var fs   = require('fs');
-var path = require('path');
 
 
 exports.readConfig = function(fileName){
@@ -13,17 +12,24 @@ exports.readConfig = function(fileName){
 		throw e;
 	}
 
-	var lines = fileConf.split('\n');
-
-	var i = 0;
+	var lines = fileConf.split(/\r?\n/);
 	var config = {};
-	for (i in lines) {
-		if(lines[i] && !lines[i].trim().match(/^#/)
-			){
-			var x = lines[i].split('=');
-			config[x[0].trim()] = x[1].replace(/[\'\"]/g,'').trim();
+	for (var i = 0; i < lines.length; i++) {
+		var line = lines[i].trim();
+		if (!line || line.match(/^#/)) continue;
+
+		var separator = line.indexOf('=');
+		if (separator <= 0) {
+			throw new Error('Invalid configuration at line ' + (i + 1));
 		}
+
+		var key = line.slice(0, separator).trim();
+		var value = line.slice(separator + 1).trim();
+		if ((value.startsWith("'") && value.endsWith("'")) ||
+			(value.startsWith('"') && value.endsWith('"'))) {
+			value = value.slice(1, -1);
+		}
+		config[key] = value;
 	}
 	return config;
 }
-

@@ -2,6 +2,8 @@ var fs   = require('fs');
 var readline = require('readline');
 var path = require('path');
 var crypto = require('crypto');
+var passwords = require('./lib/passwords.js');
+var anonymousLogin = require('./lib/anonymous-login.js');
 
 /* parameters -
  *   must be initialized.
@@ -24,17 +26,7 @@ exports.checkPasswdUser = function(user, pwIn, cbfunc){
 	
 	self.getUserAll(user, function(userInf){
 		if(userInf){
-			var sh;
-			try{ 
-				sh = userInf['passHashed'].split('$');
-			}catch(e){ 
-				/* XXX */
-				debugLog(e);
-				cbfunc(undefined);
-				return;
-			}
-			if(self.verifyHashedPassString(pwIn, sh[0]) 
-												=== userInf['passHashed']){
+			if(passwords.verifyPassword(pwIn, userInf['passHashed'], self.hashAlgo)){
 				cbfunc(userInf);
 			}else{
 				cbfunc(undefined);
@@ -42,6 +34,22 @@ exports.checkPasswdUser = function(user, pwIn, cbfunc){
 		}else{
 			cbfunc(undefined);
 		}
+	});
+}
+/* authenticate an FTP login, including the optional anonymous account */
+exports.authenticateFtpUser = function(user, pwIn, allowAnonymous, cbfunc){
+	if(!anonymousLogin.isAnonymousUser(user)) {
+		self.checkPasswdUser(user, pwIn, cbfunc);
+		return;
+	}
+
+	if(!allowAnonymous || !anonymousLogin.isValidAnonymousPassword(pwIn)) {
+		cbfunc(undefined);
+		return;
+	}
+
+	self.getUserAll('guest', function(userInf) {
+		cbfunc(userInf);
 	});
 }
 /* check group password (only wraped function) */
@@ -94,8 +102,7 @@ exports.verifyHashedPassString = function(pwText, salt){
 }
 
 exports.createHashedPassString = function(pwText){
-	return self.verifyHashedPassString(pwText,
-						 (Math.floor(Math.random() * 256 * 256)).toString(16));
+	return passwords.hashPassword(pwText);
 }
 /*  [addUser]
  *    rc:     user infomations { user: 'name', ... }
@@ -560,10 +567,14 @@ exports.getSubDirectories　= function (directory, cbfunc){ /* cbfunc(dir) */
 
 exports.readAcl　= function (directory, cbfunc){ /* cbfunc(directory,acl) */
 	var acl = {};
-	var reader = fs.createReadStream(path.join(directory,'.acl'));
-	var rl = readline.createInterface({'input': reader, 'output': {}});
-	rl.on('line',function(line){
-		if(line && !line.match(/^#.*/)) {
+	fs.readFile(path.join(directory, '.acl'), encoding, function(error, data){
+		if(error){
+			debugLog('.acl file NOT found.: ' + error.message);
+			cbfunc(path.basename(directory), acl);
+			return;
+		}
+		String(data).split(/\r?\n/).forEach(function(line){
+			if(!line || line.match(/^#.*/)) return;
 			var v = line.split(/[\s]+/);
 			if( v[0] === '*'){
 				acl[v[1]] =  v[2];
@@ -571,46 +582,30 @@ exports.readAcl　= function (directory, cbfunc){ /* cbfunc(directory,acl) */
 				acl['+' + v[0]] =  v[1];
 				acl[v[1]] =  v[2];
 			}
-		}
-	});
-	reader.on('error',function(e){
-		/* no such file or permission denied .. */
+		});
 		cbfunc(path.basename(directory),acl);
-		return acl;	
 	});
-
-	rl.on('close',function(){
-		cbfunc(path.basename(directory),acl);
-		return acl;
-	});
-	rl.resume();
 }
 
 exports.getAcl = function (directory, opt , cbfunc){
-	var reader = fs.createReadStream(path.join(directory,'.acl'));
-	var rl = readline.createInterface({'input': reader, 'output': {}});
-
 	var ret = {};
-
-	rl.on('line', function(line) {
-		if(line && !line.match(/^#.*/)) {
+	fs.readFile(path.join(directory, '.acl'), encoding, function(error, data){
+		if(error){
+			debugLog('.acl file NOT found.: ' + error.message);
+			cbfunc(ret);
+			return;
+		}
+		String(data).split(/\r?\n/).forEach(function(line){
+			if(!line || line.match(/^#.*/)) return;
 			var rc = line.split(/[\s]+/)
 			if(opt === 1){
 				ret[rc[1]] = rc[2];
 			}else if (opt === 0 && rc[0] !== '*'){
 				ret[rc[0]] = [rc[1],rc[2]];
 			}
-		}
-	});
-	rl.on('close', function() {
+		});
 		cbfunc(ret);
 	});
-	reader.on('error', function(e) {
-		debugLog('.acl file NOT found.: ' +  e.message);
-		cbfunc(ret);
-	});
-
-	rl.resume();
 }
 exports.getAclRecords = function (directory, cbfunc){
 	this.getAcl(directory, 1 , cbfunc);
