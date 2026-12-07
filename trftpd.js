@@ -44,6 +44,10 @@ var tlsCert		 = undefined;
 var sysType      = os.type();
 var config = conf.readConfig(pathConf);
 var allowAnonymous = config['AllowAnonymous'] === 'true';
+var uploadFileMode = config['UploadFileMode'] ?? '0600';
+if(!/^0?[0-7]{3}$/.test(uploadFileMode))
+	throw new Error('UploadFileMode must be an octal file mode such as 0600 or 0644');
+uploadFileMode = Number.parseInt(uploadFileMode, 8);
 var dataConnectionTimeoutMs = Number(config['DataConnectionTimeoutMs']) || 30000;
 var passivePortMin = Number(config['PassivePortMin']) || 30001;
 var passivePortMax = Number(config['PassivePortMax']) || 39999;
@@ -717,7 +721,7 @@ class FtpCommandInterpreter extends  emitter{
 					}
 					if(replyCode === 226){
 						try {
-							uploadTarget.commit();
+							uploadTarget.commit(uploadFileMode);
 							session.reply(226);
 							session.emit('stored', session.user, storFile,
 								writer.bytesWritten);

@@ -21,6 +21,9 @@ test('commits a flushed temporary upload over the destination', async (t) => {
 
 	target.commit();
 	assert.equal(fs.readFileSync(destination, 'utf8'), 'new contents');
+	if (process.platform !== 'win32') {
+		assert.equal(fs.statSync(destination).mode & 0o777, 0o600);
+	}
 	assert.equal(fs.existsSync(target.temporaryPath), false);
 });
 

@@ -170,6 +170,7 @@ test.before(async () => {
 		'PassivePortMin = 30001',
 		'PassivePortMax = 39999',
 		'DataConnectionTimeoutMs = 3000',
+		'UploadFileMode = 0644',
 		"HashAlgo = 'sha256'",
 		"PathPasswd = 'etc/passwd'",
 		"PathGroup = 'etc/group'",
@@ -284,6 +285,9 @@ test('supports PASV command-before-data and data-before-command orderings', asyn
 });
 
 test('completes an active-mode RETR after the data socket flushes', async () => {
+	const filename = 'active-retr-integration.txt';
+	const contents = 'active RETR payload';
+	fs.writeFileSync(path.join(runtime, 'files', filename), contents);
 	const client = await connectControl();
 	await login(client);
 	const listener = net.createServer();
@@ -303,11 +307,11 @@ test('completes an active-mode RETR after the data socket flushes', async () => 
 	client.socket.write('PORT 127,0,0,1,' + Math.floor(port / 256) + ',' +
 		(port % 256) + '\r\n');
 	assert.match(await timeout(client.lines.next(), 'PORT reply'), /^200 /);
-	client.socket.write('RETR /README.txt\r\n');
+	client.socket.write('RETR /' + filename + '\r\n');
 	assert.match(await timeout(client.lines.next(), 'RETR preliminary reply'), /^150 /);
 	assert.equal(
 		(await timeout(data, 'active RETR data')).toString('utf8'),
-		fs.readFileSync(path.join(runtime, 'files/README.txt'), 'utf8')
+		contents
 	);
 	assert.match(await timeout(client.lines.next(), 'RETR completion'), /^226 /);
 	listener.close();
@@ -345,10 +349,11 @@ test('commits a successful STOR without leaving a partial file', async () => {
 	data.socket.end('complete upload');
 	await timeout(data.completed, 'upload data completion');
 	assert.match(await timeout(client.lines.next(), 'STOR completion'), /^226 /);
-	assert.equal(
-		fs.readFileSync(path.join(runtime, 'files/upload-integration.txt'), 'utf8'),
-		'complete upload'
-	);
+	const destination = path.join(runtime, 'files/upload-integration.txt');
+	assert.equal(fs.readFileSync(destination, 'utf8'), 'complete upload');
+	if (process.platform !== 'win32') {
+		assert.equal(fs.statSync(destination).mode & 0o777, 0o644);
+	}
 	assert.deepEqual(
 		fs.readdirSync(path.join(runtime, 'files')).filter(name => name.endsWith('.part')),
 		[]

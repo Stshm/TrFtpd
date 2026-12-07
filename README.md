@@ -59,6 +59,18 @@ Passive data connections use `PassivePortMin` through `PassivePortMax`.
 idle data sockets, and TLS data handshakes. Occupied passive ports are retried
 up to ten times within the configured range.
 
+On POSIX systems, `UploadFileMode` sets the final permissions for successful
+FTP uploads, including overwrites. It defaults to `0600`. To let a web server
+running under a different OS account read the uploaded files, set
+`UploadFileMode = 0644` and ensure that account can traverse the parent
+directories. Restart trftpd to apply the setting.
+
+Uploads are initially created with mode `0600` subject to the process umask.
+After a successful transfer, trftpd applies the configured mode before renaming
+the file into place and before calling the upload handler. The final mode is
+independent of the process umask. On Windows, file access follows the
+filesystem's permissions.
+
 ## Administrator setup
 
 The administrator login name is fixed as `admin`. Set its deployment password
